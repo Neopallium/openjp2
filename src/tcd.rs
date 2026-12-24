@@ -2468,7 +2468,7 @@ pub(crate) fn tcd_copy_tile_data(p_tcd: &mut Tcd, mut p_src: &[u8], image: &Core
         let (src, remain) = p_src.split_at(l_nb_elem);
         if l_img_comp.sgnd != 0 {
           for (src, dest) in src.iter().zip(l_dest.iter_mut()) {
-            *dest = *src as i32;
+            *dest = *src as i8 as i32;
           }
         } else {
           for (src, dest) in src.iter().zip(l_dest.iter_mut()) {
@@ -2482,7 +2482,7 @@ pub(crate) fn tcd_copy_tile_data(p_tcd: &mut Tcd, mut p_src: &[u8], image: &Core
         if l_img_comp.sgnd != 0 {
           let (chunks, _) = src.as_chunks::<2>();
           for (src, dest) in chunks.iter().zip(l_dest.iter_mut()) {
-            *dest = u16::from_ne_bytes(*src) as i32;
+            *dest = i16::from_ne_bytes(*src) as i32;
           }
         } else {
           let (chunks, _) = src.as_chunks::<2>();
