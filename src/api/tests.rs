@@ -3309,3 +3309,39 @@ fn dump_shows_the_tile_index_block_for_tlm_streams() {
     text
   );
 }
+
+/// Signed samples of one and two bytes keep their sign through a lossless round trip.
+#[test]
+fn signed_samples_round_trip() {
+  for (prec, lo, hi) in [
+    (5, -16, 15),
+    (8, -128, 127),
+    (12, -2048, 2047),
+    (16, -32768, 32767),
+  ] {
+    let data = vec![lo, lo + 1, -1, 0, 1, hi];
+    let image = Image::from_core_image(CoreImage {
+      x1: 6,
+      y1: 1,
+      numcomps: 1,
+      color_space: ColorSpace::Gray,
+      comps: vec![CoreImageComp {
+        dx: 1,
+        dy: 1,
+        w: 6,
+        h: 1,
+        prec,
+        bpp: prec,
+        sgnd: 1,
+        data: data.clone(),
+        ..Default::default()
+      }],
+      ..Default::default()
+    });
+    let j2k = image
+      .encode(EncodeParameters::new().num_resolutions(1))
+      .unwrap();
+    let back = Image::from_bytes(&j2k).unwrap();
+    assert_eq!(back.components()[0].data, data, "{}-bit", prec);
+  }
+}
