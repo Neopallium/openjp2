@@ -262,7 +262,8 @@ impl T1Coder {
   }
 }
 
-/* Per-worker T1 workspaces, one pool per direction.  The decoder and the
+/* T1 workspaces, one per rayon worker and one per thread outside a rayon
+pool, kept separately per direction.  The decoder and the
 encoder each own their pool so a decoded MQ sentinel can never leak into
 an encode running later on the same worker - the decode->encode sharing
 hazard is gone structurally (mqc_init_enc still zeroes the sentinel
@@ -274,6 +275,28 @@ pub(crate) struct T1Pool {
 
 static T1_DECODE_POOL: std::sync::OnceLock<T1Pool> = std::sync::OnceLock::new();
 static T1_ENCODE_POOL: std::sync::OnceLock<T1Pool> = std::sync::OnceLock::new();
+
+type T1Local = std::thread::LocalKey<std::cell::RefCell<Option<T1Coder>>>;
+
+thread_local! {
+  // The workspaces of a thread that is not a rayon worker (every thread
+  // without the `rayon` feature).  It has no pool slot of its own: sharing
+  // one would make the caller's threads take turns on each code-block.
+  static T1_DECODE_LOCAL: std::cell::RefCell<Option<T1Coder>> =
+    const { std::cell::RefCell::new(None) };
+  static T1_ENCODE_LOCAL: std::cell::RefCell<Option<T1Coder>> =
+    const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the calling thread's decode workspace.
+fn with_decode_t1<R>(f: impl FnOnce(&mut T1Coder) -> R) -> R {
+  T1Pool::with(&T1_DECODE_POOL, &T1_DECODE_LOCAL, f)
+}
+
+/// Runs `f` on the calling thread's encode workspace.
+fn with_encode_t1<R>(f: impl FnOnce(&mut T1Coder) -> R) -> R {
+  T1Pool::with(&T1_ENCODE_POOL, &T1_ENCODE_LOCAL, f)
+}
 
 /// The whole-tile decode write-back target: the tile buffer guarded by the
 /// tile mutex, typed by the transform (5-3 writes i32 coefficients, 9-7
@@ -299,12 +322,19 @@ impl T1Pool {
     }
   }
 
-  fn with<R>(&self, f: impl FnOnce(&mut T1Coder) -> R) -> R {
-    let idx = crate::par::current_thread_index().unwrap_or(0) % self.slots.len();
+  fn with<R>(
+    pool: &std::sync::OnceLock<T1Pool>,
+    local: &'static T1Local,
+    f: impl FnOnce(&mut T1Coder) -> R,
+  ) -> R {
+    let Some(idx) = crate::par::current_thread_index() else {
+      return local.with(|t1| f(t1.borrow_mut().get_or_insert_with(T1Coder::new)));
+    };
+    let slots = &pool.get_or_init(T1Pool::new).slots;
     /* Recover from a poisoned slot (a panic mid-codeblock): the partially
     written workspace is exactly what the old thread-local would have
     retained too, and the panic itself is caught at the API boundary. */
-    let mut slot = self.slots[idx]
+    let mut slot = slots[idx % slots.len()]
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
     let t1 = slot.get_or_insert_with(T1Coder::new);
@@ -1827,7 +1857,7 @@ fn t1_clbl_decode_processor(
   }
 
   // Per-worker decode workspace (see T1Pool).
-  let ret = T1_DECODE_POOL.get_or_init(T1Pool::new).with(|t1| {
+  let ret = with_decode_t1(|t1| {
     t1.mustuse_cblkdatabuffer = mustuse_cblkdatabuffer;
     let r = if tccp.cblksty & J2K_CCP_CBLKSTY_HT != 0 {
       t1_ht_decode_cblk(
@@ -2378,7 +2408,7 @@ fn t1_cblk_encode_processor(
   let mut y = cblk.y0 - band_y0;
 
   // Per-worker encode workspace (see T1Pool).
-  let (ret, cumwmsedec) = T1_ENCODE_POOL.get_or_init(T1Pool::new).with(|t1| {
+  let (ret, cumwmsedec) = with_encode_t1(|t1| {
     let mut ret: crate::types::OpResult = Err(());
 
     x += off_x as i32;
@@ -2924,4 +2954,29 @@ fn t1_encode_cblk(
     passno += 1;
   }
   cumwmsedec
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Threads outside a rayon pool each have a workspace: one can be used
+  /// while another thread is inside its own.
+  #[test]
+  fn caller_threads_do_not_share_a_workspace() {
+    fn check(with: fn(&mut dyn FnMut(&mut T1Coder))) {
+      with(&mut |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+          with(&mut |_| {
+            let _ = tx.send(());
+          })
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+          .expect("the second thread waits for the first one's workspace");
+      });
+    }
+    check(|f| with_decode_t1(f));
+    check(|f| with_encode_t1(f));
+  }
 }
